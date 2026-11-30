@@ -539,6 +539,6 @@ If you need higher resolution, you could apply super resolution models such as [
 # Disclaimer/License
 1. `code`: The code of MuseTalk is released under the MIT License. There is no limitation for both academic and commercial usage.
 1. `model`: The trained model are available for any purpose, even commercially.
-1. `other opensource model`: Other open-source models used must comply with their license, such as `whisper`, `ft-mse-vae`, `dwpose`, `S3FD`, etc..
-1. The testdata are collected from internet, which are available for non-commercial research purposes only.
+1. `other opensource model`: Other open-source models used must comply with their license, such as `whisper`, `sd-ft-mse-vae`, `dwpose`, `S3FD`, etc..
+1. Model weights available trained on the HDTF and private dataset. Please, communicate with the HDTF owner about commercialization issues.
 1. `AIGC`: This project strives to impact the domain of AI-driven video generation positively. Users are granted the freedom to create videos using this tool, but they are expected to comply with local laws and utilize it responsibly. The developers do not assume any responsibility for potential misuse by users.
