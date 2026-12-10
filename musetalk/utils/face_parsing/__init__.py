@@ -62,11 +62,21 @@ class FaceParsing():
         net = BiSeNet(resnet_path)
         if torch.cuda.is_available():
             net.cuda()
-            net.load_state_dict(torch.load(model_pth)) 
+            net.load_state_dict(torch.load(model_pth, weights_only=False)) 
         else:
-            net.load_state_dict(torch.load(model_pth, map_location=torch.device('cpu')))
+            net.load_state_dict(torch.load(model_pth, map_location=torch.device('cpu'), weights_only=False))
+            if torch.backends.mps.is_available():
+                net.to("mps")
         net.eval()
         return net
+
+    @property
+    def device(self):
+        if torch.cuda.is_available():
+            return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
 
     def image_preprocess(self):
         return transforms.Compose([
@@ -79,13 +89,13 @@ class FaceParsing():
             image = Image.open(image)
 
         width, height = image.size
+        if image.mode != "RGB":
+            image = image.convert("RGB")
         with torch.no_grad():
             image = image.resize(size, Image.BILINEAR)
             img = self.preprocess(image)
-            if torch.cuda.is_available():
-                img = torch.unsqueeze(img, 0).cuda()
-            else:
-                img = torch.unsqueeze(img, 0)
+            dev = self.device
+            img = torch.unsqueeze(img, 0).to(dev)
             out = self.net(img)[0]
             parsing = out.squeeze(0).cpu().numpy().argmax(0)
             

@@ -1,0 +1,3 @@
+task_0:
+  video_path: "./data/video/yongen.mp4"
+  audio_path: "./data/audio/yongen.wav"

@@ -28,6 +28,23 @@ def fast_check_ffmpeg():
         return False
 
 @torch.no_grad()
+def auto_batch_size(batch_size):
+    """Cap the batch size on machines with limited unified memory.
+
+    Model weights alone are ~3.6 GB in fp32, and MPS allocations count against
+    the same pool as the OS. On machines below 24 GB, batch 8 can push the
+    working set close to the wired-memory limit, so fall back to batch 4.
+    """
+    try:
+        total_bytes = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]).strip())
+    except Exception:
+        return batch_size
+    total_gb = total_bytes / float(1024 ** 3)
+    if total_gb < 24 and batch_size > 4:
+        print(f"[mem guard] {total_gb:.0f} GB unified memory: batch_size {batch_size} -> 4")
+        return 4
+    return batch_size
+
 def main(args):
     # Configure ffmpeg path
     if not fast_check_ffmpeg():
@@ -39,7 +56,12 @@ def main(args):
             print("Warning: Unable to find ffmpeg, please ensure ffmpeg is properly installed")
     
     # Set computing device
-    device = torch.device(f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device(f"cuda:{args.gpu_id}")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     # Load model weights
     vae, unet, pe = load_all_model(
         unet_model_path=args.unet_model_path, 
@@ -183,7 +205,7 @@ def main(args):
             # Batch inference
             print("Starting inference")
             video_num = len(whisper_chunks)
-            batch_size = args.batch_size
+            batch_size = auto_batch_size(args.batch_size)
             gen = datagen(
                 whisper_chunks=whisper_chunks,
                 vae_encode_latents=input_latent_list_cycle,
@@ -207,28 +229,49 @@ def main(args):
             
             # Pad generated images to original video size
             print("Padding generated images to original video size")
+            n_expected = len(frame_list)
+            fallback = 0
             for i, res_frame in enumerate(tqdm(res_frame_list)):
                 bbox = coord_list_cycle[i%(len(coord_list_cycle))]
-                ori_frame = copy.deepcopy(frame_list_cycle[i%(len(frame_list_cycle))])
+                ori_frame = frame_list_cycle[i%(len(frame_list_cycle))].copy()
                 x1, y1, x2, y2 = bbox
                 if args.version == "v15":
                     y2 = y2 + args.extra_margin
-                    y2 = min(y2, frame.shape[0])
+                    y2 = min(y2, ori_frame.shape[0])
+                combine_frame = None
                 try:
-                    res_frame = cv2.resize(res_frame.astype(np.uint8), (x2-x1, y2-y1))
-                except:
-                    continue
-                
-                # Merge results with version-specific parameters
-                if args.version == "v15":
-                    combine_frame = get_image(ori_frame, res_frame, [x1, y1, x2, y2], mode=args.parsing_mode, fp=fp)
-                else:
-                    combine_frame = get_image(ori_frame, res_frame, [x1, y1, x2, y2], fp=fp)
+                    crop = cv2.resize(res_frame.astype(np.uint8), (x2-x1, y2-y1))
+                    if args.version == "v15":
+                        combine_frame = get_image(ori_frame, crop, [x1, y1, x2, y2], mode=args.parsing_mode, fp=fp)
+                    else:
+                        combine_frame = get_image(ori_frame, crop, [x1, y1, x2, y2], fp=fp)
+                except Exception as e:
+                    combine_frame = None
+                if combine_frame is None or getattr(combine_frame, "shape", None) is None:
+                    # Safety net: write the original frame instead of skipping an index.
+                    # A missing index makes ffmpeg stop early, which freezes the tail of the video.
+                    combine_frame = ori_frame
+                    fallback += 1
                 cv2.imwrite(f"{result_img_save_path}/{str(i).zfill(8)}.png", combine_frame)
+
+            # Fill any remaining gaps so that 0..n_expected-1 exist without holes.
+            written = sorted(int(os.path.splitext(os.path.basename(p))[0]) for p in glob.glob(os.path.join(result_img_save_path, '*.png')))
+            last_good = written[0] if written else 0
+            gap = 0
+            for i in range(n_expected):
+                dst = f"{result_img_save_path}/{str(i).zfill(8)}.png"
+                if os.path.exists(dst):
+                    last_good = i
+                else:
+                    if last_good != i:
+                        shutil.copyfile(f"{result_img_save_path}/{str(last_good).zfill(8)}.png", dst)
+                        gap += 1
+            n_written = len(glob.glob(os.path.join(result_img_save_path, '*.png')))
+            print(f"[frame check] expected={n_expected} written={n_written} fallback={fallback} filled_gap={gap}")
 
             # Save prediction results
             temp_vid_path = f"{temp_dir}/temp_{input_basename}_{audio_basename}.mp4"
-            cmd_img2video = f"ffmpeg -y -v warning -r {fps} -f image2 -i {result_img_save_path}/%08d.png -vcodec libx264 -vf format=yuv420p -crf 18 {temp_vid_path}"
+            cmd_img2video = f"ffmpeg -y -v warning -r {fps} -start_number 0 -f image2 -i {result_img_save_path}/%08d.png -vcodec libx264 -vf format=yuv420p -crf 18 {temp_vid_path}"
             print("Video generation command:", cmd_img2video)
             os.system(cmd_img2video)   
             
