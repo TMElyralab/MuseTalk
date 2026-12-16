@@ -409,8 +409,11 @@ Based on our testing on a machine with 8 NVIDIA H20 GPUs:
 | 2          | 2                      | ~80GB          |                |
 | 2          | 8                      | ~85GB          | ✓              |
 
-<details close>
 ## TestCases For 1.0
+
+<details>
+<summary>Show demo videos</summary>
+
 <table class="center">
   <tr style="font-weight: bolder;text-align:center;">
         <td width="33%">Image</td>
@@ -494,7 +497,9 @@ Based on our testing on a machine with 8 NVIDIA H20 GPUs:
       <video src=https://github.com/TMElyralab/MuseTalk/assets/163980830/85a6873d-a028-4cce-af2b-6c59a1f2971d controls preload></video>
     </td>
   </tr>
-</table >
+</table>
+
+</details>
 
 #### Use of bbox_shift to have adjustable results(For 1.0)
 :mag_right: We have found that upper-bound of the mask has an important impact on mouth openness. Thus, to control the mask region, we suggest using the `bbox_shift` parameter. Positive values (moving towards the lower half) increase mouth openness, while negative values (moving towards the upper half) decrease mouth openness.
