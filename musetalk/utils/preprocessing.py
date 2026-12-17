@@ -1,155 +1,134 @@
-import sys
-from face_detection import FaceAlignment,LandmarksType
-from os import listdir, path
-import subprocess
+"""macOS / Apple Silicon preprocessing (fast path).
+
+The original pipeline relies on DWPose (mmpose/mmcv) to refine the face box with
+68 facial landmarks, which does not build on arm64 macOS. This drop-in replacement:
+
+1. uses the SFD face detector bundled with this repo to obtain the face box;
+2. expands the box slightly upwards so the forehead is included;
+3. detects on every ``detect_step`` frames at ``detect_scale`` resolution and
+   reconstructs the per-frame boxes by linear interpolation;
+4. interpolates over any missed detection (no placeholder boxes are emitted);
+5. applies a temporal median filter to remove per-frame jitter.
+"""
+import pickle
+
 import numpy as np
 import cv2
-import pickle
-import os
-import json
-from mmpose.apis import inference_topdown, init_model
-from mmpose.structures import merge_data_samples
-import torch
 from tqdm import tqdm
+from face_detection import FaceAlignment, LandmarksType
 
-# initialize the mmpose model
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-config_file = './musetalk/utils/dwpose/rtmpose-l_8xb32-270e_coco-ubody-wholebody-384x288.py'
-checkpoint_file = './models/dwpose/dw-ll_ucoco_384.pth'
-model = init_model(config_file, checkpoint_file, device=device)
+coord_placeholder = (0.0, 0.0, 0.0, 0.0)
 
-# initialize the face detection model
-device = "cuda" if torch.cuda.is_available() else "cpu"
-fa = FaceAlignment(LandmarksType._2D, flip_input=False,device=device)
+# The bundled SFD detector only accepts cpu/cuda.
+fa = FaceAlignment(LandmarksType._2D, flip_input=False, device="cpu")
 
-# maker if the bbox is not sufficient 
-coord_placeholder = (0.0,0.0,0.0,0.0)
+# Measured on Apple Silicon: single-image calls are faster than batched ones.
+DET_BATCH = 1
+DET_STEP = 3      # detect every N frames, interpolate the rest
+DET_SCALE = 0.5   # run detection at half resolution, then map the box back
 
-def resize_landmark(landmark, w, h, new_w, new_h):
-    w_ratio = new_w / w
-    h_ratio = new_h / h
-    landmark_norm = landmark / [w, h]
-    landmark_resized = landmark_norm * [new_w, new_h]
-    return landmark_resized
 
 def read_imgs(img_list):
     frames = []
-    print('reading images...')
+    print("reading images...")
     for img_path in tqdm(img_list):
-        frame = cv2.imread(img_path)
-        frames.append(frame)
+        frames.append(cv2.imread(img_path))
     return frames
 
-def get_bbox_range(img_list,upperbondrange =0):
-    frames = read_imgs(img_list)
-    batch_size_fa = 1
-    batches = [frames[i:i + batch_size_fa] for i in range(0, len(frames), batch_size_fa)]
-    coords_list = []
-    landmarks = []
-    if upperbondrange != 0:
-        print('get key_landmark and face bounding boxes with the bbox_shift:',upperbondrange)
-    else:
-        print('get key_landmark and face bounding boxes with the default value')
-    average_range_minus = []
-    average_range_plus = []
-    for fb in tqdm(batches):
-        results = inference_topdown(model, np.asarray(fb)[0])
-        results = merge_data_samples(results)
-        keypoints = results.pred_instances.keypoints
-        face_land_mark= keypoints[0][23:91]
-        face_land_mark = face_land_mark.astype(np.int32)
-        
-        # get bounding boxes by face detetion
-        bbox = fa.get_detections_for_batch(np.asarray(fb))
-        
-        # adjust the bounding box refer to landmark
-        # Add the bounding box to a tuple and append it to the coordinates list
-        for j, f in enumerate(bbox):
-            if f is None: # no face in the image
-                coords_list += [coord_placeholder]
-                continue
-            
-            half_face_coord =  face_land_mark[29]#np.mean([face_land_mark[28], face_land_mark[29]], axis=0)
-            range_minus = (face_land_mark[30]- face_land_mark[29])[1]
-            range_plus = (face_land_mark[29]- face_land_mark[28])[1]
-            average_range_minus.append(range_minus)
-            average_range_plus.append(range_plus)
-            if upperbondrange != 0:
-                half_face_coord[1] = upperbondrange+half_face_coord[1] #手动调整  + 向下（偏29）  - 向上（偏28）
 
-    text_range=f"Total frame:「{len(frames)}」 Manually adjust range : [ -{int(sum(average_range_minus) / len(average_range_minus))}~{int(sum(average_range_plus) / len(average_range_plus))} ] , the current value: {upperbondrange}"
-    return text_range
-    
+def _expand_box(box, frame_shape, bbox_shift=0, top_ratio=0.10):
+    """Expand the detected box upwards and clamp it inside the frame."""
+    x1, y1, x2, y2 = [float(v) for v in box]
+    h, w = frame_shape[:2]
+    bh = y2 - y1
+    y1 = max(0.0, y1 - bh * top_ratio + bbox_shift)
+    return (int(round(max(0, x1))), int(round(y1)), int(round(min(w, x2))), int(round(min(h, y2))))
 
-def get_landmark_and_bbox(img_list,upperbondrange =0):
+
+def _detect_batch(frames, idxs, shift):
+    """Detect faces for the given frame indices.
+
+    Detection runs on downscaled frames (DET_SCALE) and the resulting box is
+    scaled back to the original resolution. Returns {frame_index: box or None}.
+    """
+    out = {}
+    for i in idxs:
+        frame = frames[i]
+        small = cv2.resize(frame, None, fx=DET_SCALE, fy=DET_SCALE, interpolation=cv2.INTER_AREA)
+        dets = fa.get_detections_for_batch(np.asarray([small]))
+        det = dets[0] if dets else None
+        if det is None:
+            out[i] = None
+        else:
+            box = [v / DET_SCALE for v in det]
+            out[i] = _expand_box(box, frame.shape, shift)
+    return out
+
+
+def _fill_and_interp(known, n):
+    """Interpolate sparse detections into one box per frame.
+
+    The first and last frames are extended with the nearest valid box, so the
+    returned list always covers ``range(n)`` and never contains placeholders.
+    """
+    keys = sorted(known.keys())
+    if not keys:
+        raise RuntimeError("No face detected in this clip; cannot drive the lips.")
+    arr = np.array([known[k] for k in keys], dtype=np.float32)
+    pos = np.array(keys, dtype=np.float32)
+    xs = np.arange(n, dtype=np.float32)
+    coords = []
+    for c in range(4):
+        vals = np.interp(xs, pos, arr[:, c])
+        coords.append(vals)
+    stacked = np.stack(coords, axis=1)
+    return [(int(round(a)), int(round(b)), int(round(c)), int(round(d))) for a, b, c, d in stacked]
+
+
+def _smooth(coords, k=5):
+    """Temporal median filter over the box coordinates."""
+    if not coords:
+        return coords
+    arr = np.array(coords, dtype=np.float32)
+    k = min(k, len(arr) if len(arr) % 2 else len(arr) - 1) or 1
+    pad = k // 2
+    padded = np.pad(arr, ((pad, pad), (0, 0)), mode="edge")
+    smooth = np.stack([np.median(padded[i:i + k], axis=0) for i in range(len(arr))])
+    return [tuple(int(round(v)) for v in row) for row in smooth]
+
+
+def get_bbox_range(img_list, upperbondrange=0):
+    print("bbox_shift: SFD detection + interpolation + temporal smoothing (no DWPose range stats)")
+    return "sfd mode"
+
+
+def get_landmark_and_bbox(img_list, upperbondrange=0, detect_step=DET_STEP):
     frames = read_imgs(img_list)
-    batch_size_fa = 1
-    batches = [frames[i:i + batch_size_fa] for i in range(0, len(frames), batch_size_fa)]
-    coords_list = []
-    landmarks = []
-    if upperbondrange != 0:
-        print('get key_landmark and face bounding boxes with the bbox_shift:',upperbondrange)
-    else:
-        print('get key_landmark and face bounding boxes with the default value')
-    average_range_minus = []
-    average_range_plus = []
-    for fb in tqdm(batches):
-        results = inference_topdown(model, np.asarray(fb)[0])
-        results = merge_data_samples(results)
-        keypoints = results.pred_instances.keypoints
-        face_land_mark= keypoints[0][23:91]
-        face_land_mark = face_land_mark.astype(np.int32)
-        
-        # get bounding boxes by face detetion
-        bbox = fa.get_detections_for_batch(np.asarray(fb))
-        
-        # adjust the bounding box refer to landmark
-        # Add the bounding box to a tuple and append it to the coordinates list
-        for j, f in enumerate(bbox):
-            if f is None: # no face in the image
-                coords_list += [coord_placeholder]
-                continue
-            
-            half_face_coord =  face_land_mark[29]#np.mean([face_land_mark[28], face_land_mark[29]], axis=0)
-            range_minus = (face_land_mark[30]- face_land_mark[29])[1]
-            range_plus = (face_land_mark[29]- face_land_mark[28])[1]
-            average_range_minus.append(range_minus)
-            average_range_plus.append(range_plus)
-            if upperbondrange != 0:
-                half_face_coord[1] = upperbondrange+half_face_coord[1] #手动调整  + 向下（偏29）  - 向上（偏28）
-            half_face_dist = np.max(face_land_mark[:,1]) - half_face_coord[1]
-            min_upper_bond = 0
-            upper_bond = max(min_upper_bond, half_face_coord[1] - half_face_dist)
-            
-            f_landmark = (np.min(face_land_mark[:, 0]),int(upper_bond),np.max(face_land_mark[:, 0]),np.max(face_land_mark[:,1]))
-            x1, y1, x2, y2 = f_landmark
-            
-            if y2-y1<=0 or x2-x1<=0 or x1<0: # if the landmark bbox is not suitable, reuse the bbox
-                coords_list += [f]
-                w,h = f[2]-f[0], f[3]-f[1]
-                print("error bbox:",f)
-            else:
-                coords_list += [f_landmark]
-    
-    print("********************************************bbox_shift parameter adjustment**********************************************************")
-    print(f"Total frame:「{len(frames)}」 Manually adjust range : [ -{int(sum(average_range_minus) / len(average_range_minus))}~{int(sum(average_range_plus) / len(average_range_plus))} ] , the current value: {upperbondrange}")
-    print("*************************************************************************************************************************************")
-    return coords_list,frames
-    
+    n = len(frames)
+    idxs = list(range(0, n, detect_step))
+    if idxs[-1] != n - 1:
+        idxs.append(n - 1)
+
+    print(f"Detecting faces with SFD (batch={DET_BATCH}, step={detect_step}, scale={DET_SCALE})...")
+    dets = {}
+    chunk = DET_BATCH * 4
+    for start in range(0, len(idxs), chunk):
+        part = idxs[start:start + chunk]
+        dets.update(_detect_batch(frames, part, upperbondrange))
+        print(f"  detected {min(start + chunk, len(idxs))}/{len(idxs)}", flush=True)
+
+    known = {i: b for i, b in dets.items() if b is not None}
+    missing = len(dets) - len(known)
+    coords_list = _fill_and_interp(known, n)
+    coords_list = _smooth(coords_list)
+
+    print(f"Total frame:「{n}」 sampled={len(idxs)} missed={missing} (interpolated) bbox_shift={upperbondrange}")
+    return coords_list, frames
+
 
 if __name__ == "__main__":
-    img_list = ["./results/lyria/00000.png","./results/lyria/00001.png","./results/lyria/00002.png","./results/lyria/00003.png"]
-    crop_coord_path = "./coord_face.pkl"
-    coords_list,full_frames = get_landmark_and_bbox(img_list)
-    with open(crop_coord_path, 'wb') as f:
+    img_list = ["./results/lyria/00000.png"]
+    coords_list, full_frames = get_landmark_and_bbox(img_list)
+    with open("./coord_face.pkl", "wb") as f:
         pickle.dump(coords_list, f)
-        
-    for bbox, frame in zip(coords_list,full_frames):
-        if bbox == coord_placeholder:
-            continue
-        x1, y1, x2, y2 = bbox
-        crop_frame = frame[y1:y2, x1:x2]
-        print('Cropped shape', crop_frame.shape)
-        
-        #cv2.imwrite(path.join(save_dir, '{}.png'.format(i)),full_frames[i][0][y1:y2, x1:x2])
     print(coords_list)

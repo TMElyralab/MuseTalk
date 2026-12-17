@@ -16,3 +16,14 @@ ffplay*
 debug
 exp_out
 .gradio
+
+# local development artifacts (not part of the macOS/MPS patch)
+.venv/
+_dl_*/
+input/
+*.pkl
+*.bak
+configs/inference/mac_test.yaml
+configs/inference/park*.yaml
+configs/inference/test8.yaml
+data/audio/kp8.wav
