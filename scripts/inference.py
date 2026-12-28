@@ -86,8 +86,7 @@ def main(args):
             # Get task configuration
             video_path = inference_config[task_id]["video_path"]
             audio_path = inference_config[task_id]["audio_path"]
-            if "result_name" in inference_config[task_id]:
-                args.output_vid_name = inference_config[task_id]["result_name"]
+            result_name = inference_config[task_id].get("result_name", args.output_vid_name)
             
             # Set bbox_shift based on version
             if args.version == "v15":
@@ -110,10 +109,10 @@ def main(args):
             os.makedirs(result_img_save_path, exist_ok=True)
             
             # Set output video paths
-            if args.output_vid_name is None:
+            if result_name is None:
                 output_vid_name = os.path.join(temp_dir, output_basename + ".mp4")
             else:
-                output_vid_name = os.path.join(temp_dir, args.output_vid_name)
+                output_vid_name = os.path.join(temp_dir, result_name)
             output_vid_name_concat = os.path.join(temp_dir, output_basename + "_concat.mp4")
             
             # Extract frames from source video
