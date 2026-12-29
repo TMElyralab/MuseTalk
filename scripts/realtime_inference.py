@@ -152,14 +152,14 @@ class Avatar:
 
         if os.path.isfile(self.video_path):
             video2imgs(self.video_path, self.full_imgs_path, ext='png')
+            input_img_list = sorted(glob.glob(os.path.join(self.full_imgs_path, '*.[jpJP][pnPN]*[gG]')))
         else:
-            print(f"copy files in {self.video_path}")
-            files = os.listdir(self.video_path)
-            files.sort()
-            files = [file for file in files if file.split(".")[-1] == "png"]
-            for filename in files:
-                shutil.copyfile(f"{self.video_path}/{filename}", f"{self.full_imgs_path}/{filename}")
-        input_img_list = sorted(glob.glob(os.path.join(self.full_imgs_path, '*.[jpJP][pnPN]*[gG]')))
+            # Only the generated, zero-padded cycle belongs in the reload cache.
+            files = sorted(name for name in os.listdir(self.video_path)
+                           if name.endswith(".png") and os.path.isfile(os.path.join(self.video_path, name)))
+            if all(name[:-4].isdecimal() for name in files):
+                files.sort(key=lambda name: int(name[:-4]))
+            input_img_list = [os.path.join(self.video_path, name) for name in files]
 
         print("extracting landmarks...")
         coord_list, frame_list = get_landmark_and_bbox(input_img_list, self.bbox_shift)
