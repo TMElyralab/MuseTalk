@@ -96,8 +96,10 @@ def main(args):
                 bbox_shift = inference_config[task_id].get("bbox_shift", args.bbox_shift)  # v1 uses config or default
             
             # Set output paths
-            input_basename = os.path.basename(video_path).split('.')[0]
-            audio_basename = os.path.basename(audio_path).split('.')[0]
+            input_basename = os.path.basename(os.path.normpath(video_path))
+            if not os.path.isdir(video_path):
+                input_basename = os.path.splitext(input_basename)[0]
+            audio_basename = os.path.splitext(os.path.basename(audio_path))[0]
             output_basename = f"{input_basename}_{audio_basename}"
             
             # Create temporary directories
