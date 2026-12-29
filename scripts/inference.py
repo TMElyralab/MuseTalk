@@ -4,7 +4,7 @@ import math
 import copy
 import torch
 import glob
-import shutil
+import tempfile
 import pickle
 import argparse
 import numpy as np
@@ -82,6 +82,7 @@ def main(args):
     
     # Process each task
     for task_id in inference_config:
+        scratch = None
         try:
             # Get task configuration
             video_path = inference_config[task_id]["video_path"]
@@ -105,7 +106,9 @@ def main(args):
             os.makedirs(temp_dir, exist_ok=True)
             
             # Set result save paths
-            result_img_save_path = os.path.join(temp_dir, output_basename)
+            # A failed encode must not leave frames for a shorter retry.
+            scratch = tempfile.TemporaryDirectory(dir=temp_dir)
+            result_img_save_path = os.path.join(scratch.name, "generated")
             crop_coord_save_path = os.path.join(args.result_dir, "../", input_basename+".pkl")
             os.makedirs(result_img_save_path, exist_ok=True)
             
@@ -118,11 +121,13 @@ def main(args):
             
             # Extract frames from source video
             if get_file_type(video_path) == "video":
-                save_dir_full = os.path.join(temp_dir, input_basename)
+                save_dir_full = os.path.join(scratch.name, "source")
                 os.makedirs(save_dir_full, exist_ok=True)
-                cmd = f"ffmpeg -v fatal -i {video_path} -start_number 0 {save_dir_full}/%08d.png"
-                os.system(cmd)
-                input_img_list = sorted(glob.glob(os.path.join(save_dir_full, '*.[jpJP][pnPN]*[gG]')))
+                subprocess.run([
+                    "ffmpeg", "-nostdin", "-v", "fatal", "-i", video_path,
+                    "-start_number", "0", os.path.join(save_dir_full, "%08d.png"),
+                ], check=True)
+                input_img_list = sorted(glob.glob(os.path.join(glob.escape(save_dir_full), '*.[jpJP][pnPN]*[gG]')))
                 fps = get_video_fps(video_path)
             elif get_file_type(video_path) == "image":
                 input_img_list = [video_path]
@@ -227,26 +232,31 @@ def main(args):
                 cv2.imwrite(f"{result_img_save_path}/{str(i).zfill(8)}.png", combine_frame)
 
             # Save prediction results
-            temp_vid_path = f"{temp_dir}/temp_{input_basename}_{audio_basename}.mp4"
-            cmd_img2video = f"ffmpeg -y -v warning -r {fps} -f image2 -i {result_img_save_path}/%08d.png -vcodec libx264 -vf format=yuv420p -crf 18 {temp_vid_path}"
+            temp_vid_path = os.path.join(scratch.name, "silent.mp4")
+            cmd_img2video = [
+                "ffmpeg", "-y", "-v", "warning", "-r", str(fps), "-f", "image2",
+                "-i", os.path.join(result_img_save_path, "%08d.png"),
+                "-vcodec", "libx264", "-vf", "format=yuv420p", "-crf", "18", temp_vid_path,
+            ]
             print("Video generation command:", cmd_img2video)
-            os.system(cmd_img2video)   
-            
-            cmd_combine_audio = f"ffmpeg -y -v warning -i {audio_path} -i {temp_vid_path} {output_vid_name}"
-            print("Audio combination command:", cmd_combine_audio) 
-            os.system(cmd_combine_audio)
-            
-            # Clean up temporary files
-            shutil.rmtree(result_img_save_path)
-            os.remove(temp_vid_path)
-            
-            shutil.rmtree(save_dir_full)
+            subprocess.run(cmd_img2video, check=True)
+
+            cmd_combine_audio = [
+                "ffmpeg", "-y", "-v", "warning", "-i", audio_path,
+                "-i", temp_vid_path, output_vid_name,
+            ]
+            print("Audio combination command:", cmd_combine_audio)
+            subprocess.run(cmd_combine_audio, check=True)
+
             if not args.saved_coord:
                 os.remove(crop_coord_save_path)
                     
             print(f"Results saved to {output_vid_name}")
         except Exception as e:
             print("Error occurred during processing:", e)
+        finally:
+            if scratch is not None:
+                scratch.cleanup()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
